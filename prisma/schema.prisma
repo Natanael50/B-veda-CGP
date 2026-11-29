@@ -1,0 +1,194 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id               String    @id @default(cuid())
+  email            String    @unique
+  name             String
+  passwordHash     String
+  avatarColor      String    @default("#315EFB")
+  plan             String    @default("FREE")
+  storageLimitMb    Int       @default(5120) // plan gratuito: 5 GB en MB
+  themePalette     String    @default("blue")
+  themeMode        String    @default("light")
+  themeAccent      String    @default("")
+  density          String    @default("comoda")
+  fontSize         String    @default("normal")
+  animations       Boolean   @default(true)
+  language         String    @default("es")
+  twoFactorSecret  String    @default("")
+  twoFactorEnabled Boolean   @default(false)
+  failedAttempts   Int       @default(0)
+  lockedUntil      DateTime?
+  recoveryPhrase   String    @default("")
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  sessions      Session[]
+  vaults        Vault[]
+  folders       Folder[]
+  files         FileItem[]
+  notes         Note[]
+  credentials   Credential[]
+  activities    Activity[]
+  invites       InviteCode[]
+  notifications Notification[]
+}
+
+model Session {
+  id        String    @id @default(cuid())
+  token     String    @unique
+  userId    String
+  kind      String    @default("AUTH") // AUTH | INVITE
+  inviteId  String?
+  userAgent String    @default("")
+  device    String    @default("")
+  location  String    @default("Local")
+  createdAt DateTime  @default(now())
+  lastSeen  DateTime  @default(now())
+  expiresAt DateTime
+  revoked   Boolean   @default(false)
+
+  user   User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  invite InviteCode? @relation(fields: [inviteId], references: [id], onDelete: SetNull)
+}
+
+model Vault {
+  id          String   @id @default(cuid())
+  userId      String
+  name        String
+  description String   @default("")
+  icon        String   @default("vault")
+  color       String   @default("#315EFB")
+  pinHash     String   @default("")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user        User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  files       FileItem[]
+  notes       Note[]
+  credentials Credential[]
+  folders     Folder[]
+}
+
+model Folder {
+  id        String    @id @default(cuid())
+  userId    String
+  parentId  String?
+  vaultId   String?
+  name      String
+  color     String    @default("#315EFB")
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  parent   Folder?  @relation("FolderTree", fields: [parentId], references: [id], onDelete: Cascade)
+  children Folder[] @relation("FolderTree")
+  vault    Vault?   @relation(fields: [vaultId], references: [id], onDelete: SetNull)
+  files    FileItem[]
+}
+
+model FileItem {
+  id         String    @id @default(cuid())
+  userId     String
+  folderId   String?
+  vaultId    String?
+  name       String
+  mimeType   String    @default("application/octet-stream")
+  category   String    @default("otros")
+  size       Int       @default(0)
+  storagePath String
+  sha256     String    @default("")
+  isFavorite Boolean   @default(false)
+  expiresAt  DateTime?
+  deletedAt  DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  folder Folder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  vault  Vault?  @relation(fields: [vaultId], references: [id], onDelete: SetNull)
+}
+
+model Note {
+  id         String    @id @default(cuid())
+  userId     String
+  vaultId    String?
+  title      String
+  content    String    @default("")
+  tags       String    @default("[]")
+  isFavorite Boolean   @default(false)
+  pinHash    String    @default("")
+  deletedAt  DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  user  User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  vault Vault?  @relation(fields: [vaultId], references: [id], onDelete: SetNull)
+}
+
+model Credential {
+  id          String    @id @default(cuid())
+  userId      String
+  vaultId     String?
+  serviceName String
+  username    String
+  passwordEnc String
+  url         String    @default("")
+  category    String    @default("general")
+  notes       String    @default("")
+  isFavorite  Boolean   @default(false)
+  deletedAt   DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  user  User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  vault Vault?  @relation(fields: [vaultId], references: [id], onDelete: SetNull)
+}
+
+model InviteCode {
+  id         String    @id @default(cuid())
+  userId     String
+  code       String    @unique
+  targetType String // FILE | FOLDER
+  targetId   String
+  targetName String    @default("")
+  permission String    @default("READ") // READ | EDIT
+  expiresAt  DateTime
+  revoked    Boolean   @default(false)
+  uses       Int       @default(0)
+  createdAt  DateTime  @default(now())
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessions Session[]
+}
+
+model Activity {
+  id        String   @id @default(cuid())
+  userId    String
+  type      String
+  detail    String
+  meta      String   @default("")
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  type      String
+  title     String
+  body      String   @default("")
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
