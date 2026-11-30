@@ -162,3 +162,81 @@ body {
   100% { transform: rotate(360deg); }
 }
 .av-unlock-ring { animation: av-unlock 1.1s linear infinite; }
+
+
+/* Refinamiento de interfaz: superficies suaves, navegación legible y targets táctiles */
+.av-app {
+  min-height: 100dvh;
+  background-image: radial-gradient(ellipse at 14% 0%, color-mix(in srgb, var(--av-primary) 5%, transparent), transparent 42rem);
+}
+
+.av-sidebar {
+  background: color-mix(in srgb, var(--av-surface) 96%, var(--av-primary));
+  border-color: var(--border);
+}
+
+.av-nav-link {
+  position: relative;
+  min-height: 2.75rem;
+}
+
+.av-nav-link.is-active {
+  color: var(--av-accent);
+  background: color-mix(in srgb, var(--av-accent) 9%, var(--av-surface));
+}
+
+.av-nav-link.is-active::before {
+  content: "";
+  position: absolute;
+  left: 0.25rem;
+  top: 0.55rem;
+  bottom: 0.55rem;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--av-accent);
+}
+
+.av-topbar {
+  background: color-mix(in srgb, var(--av-surface) 88%, transparent);
+  border-color: var(--border);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+}
+
+.av-search-shortcut {
+  background: color-mix(in srgb, var(--av-surface) 78%, var(--av-bg));
+}
+
+.av-storage-card {
+  background: color-mix(in srgb, var(--av-primary) 4%, var(--av-surface));
+  border-color: color-mix(in srgb, var(--av-primary) 12%, var(--border));
+}
+
+.av-mobile-nav {
+  padding-bottom: max(env(safe-area-inset-bottom), 0.3rem);
+  background: color-mix(in srgb, var(--av-surface) 94%, transparent);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+  border-color: var(--border);
+}
+
+.av-mobile-nav > div > button {
+  min-height: 3.25rem;
+  touch-action: manipulation;
+}
+
+:where(button, a, input, select, textarea, [role="button"]):focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--av-accent) 70%, white);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-no-anim="1"]) *,
+  html:not([data-no-anim="1"]) *::before,
+  html:not([data-no-anim="1"]) *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

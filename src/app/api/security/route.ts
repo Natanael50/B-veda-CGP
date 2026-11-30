@@ -1,22 +1,25 @@
 import { NextRequest } from "next/server";
 import { db } from "@/lib/db";
 import { getAuth, unauthorized, logActivity } from "@/lib/auth";
+import { fileVaultScopeWhere, getVaultScope, vaultScopeWhere } from "@/lib/vault-access";
 
 /* Centro de seguridad: sesiones activas, dispositivos, alertas, estado */
 export async function GET(req: NextRequest) {
   const auth = await getAuth(req);
   if (!auth || auth.session.kind !== "AUTH") return unauthorized();
   const userId = auth.user.id;
+  const scope = await getVaultScope(userId, auth.session.id);
 
-  const [sessions, failedLogins, invites, credentials, files, notes, backups, user] = await Promise.all([
+  const [sessions, failedLogins, invites, credentials, files, notes, backups, user, mfaRecoveryCodesRemaining] = await Promise.all([
     db.session.findMany({ where: { userId, revoked: false, expiresAt: { gt: new Date() } }, orderBy: { lastSeen: "desc" } }),
     db.activity.findMany({ where: { userId, type: { in: ["security_2fa"] } }, orderBy: { createdAt: "desc" }, take: 5 }),
     db.inviteCode.findMany({ where: { userId, revoked: false, expiresAt: { gt: new Date() } } }),
-    db.credential.findMany({ where: { userId, deletedAt: null }, select: { id: true, serviceName: true, updatedAt: true } }),
-    db.fileItem.count({ where: { userId, deletedAt: null } }),
-    db.note.count({ where: { userId, deletedAt: null } }),
+    db.credential.findMany({ where: { userId, deletedAt: null, AND: [vaultScopeWhere(scope)] }, select: { id: true, serviceName: true, updatedAt: true } }),
+    db.fileItem.count({ where: { userId, deletedAt: null, AND: [fileVaultScopeWhere(scope)] } }),
+    db.note.count({ where: { userId, deletedAt: null, AND: [vaultScopeWhere(scope)] } }),
     db.activity.findMany({ where: { userId, type: "backup_create" }, orderBy: { createdAt: "desc" }, take: 1 }),
     db.user.findUnique({ where: { id: userId }, select: { twoFactorEnabled: true, recoveryPhrase: true, passwordHash: true, createdAt: true } }),
+    db.mfaRecoveryCode.count({ where: { userId, consumedAt: null } }),
   ]);
 
   const securityScore =
@@ -33,6 +36,7 @@ export async function GET(req: NextRequest) {
     activeInvites: invites.length,
     credentials: credentials.length,
     twoFactorEnabled: user?.twoFactorEnabled ?? false,
+    mfaRecoveryCodesRemaining: user?.twoFactorEnabled ? mfaRecoveryCodesRemaining : 0,
     hasRecoveryPhrase: Boolean(user?.recoveryPhrase),
     lastBackup: backups[0]?.createdAt ?? null,
     securityScore: Math.min(100, securityScore),

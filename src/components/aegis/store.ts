@@ -5,8 +5,10 @@ import { create } from "zustand";
 
 export type View =
   | "dashboard" | "files" | "media" | "documents" | "notes" | "passwords"
-  | "vaults" | "shared" | "favorites" | "recent" | "trash"
-  | "security" | "activity" | "settings" | "help";
+  | "vaults" | "shared" | "favorites" | "recent" | "trash" | "duplicates"
+  | "transfers" | "uploadRequests" | "security" | "activity" | "settings" | "help";
+
+export type FileNavigationTarget = { fileId: string; folderId: string | null; requestId: number };
 
 export type UserInfo = {
   id: string;
@@ -15,6 +17,7 @@ export type UserInfo = {
   avatarColor: string;
   plan: string;
   storageLimit: number;
+  storageAlertThresholds: number[];
   themePalette: string;
   themeMode: string;
   themeAccent: string;
@@ -25,11 +28,22 @@ export type UserInfo = {
   twoFactorEnabled: boolean;
 };
 
+export type VaultContext = { id: string; name: string; expiresAt?: string };
+
 type AegisStore = {
   view: View;
   setView: (v: View) => void;
+  activeVault: VaultContext | null;
+  setActiveVault: (v: VaultContext | null) => void;
+  uploadVault: VaultContext | null;
+  setUploadVault: (v: VaultContext | null) => void;
+  uploadFolderId: string | null;
+  setUploadFolderId: (id: string | null) => void;
+  fileNavigationTarget: FileNavigationTarget | null;
+  navigateToFile: (target: { fileId: string; folderId: string | null }) => void;
+  clearFileNavigationTarget: () => void;
   user: UserInfo | null;
-  setUser: (u: UserInfo | null) => void;
+  setUser: (u: UserInfo | null | ((current: UserInfo | null) => UserInfo | null)) => void;
   refreshKey: number;
   bumpRefresh: () => void;
   searchOpen: boolean;
@@ -38,13 +52,24 @@ type AegisStore = {
   setUploadOpen: (b: boolean) => void;
   locked: boolean;
   setLocked: (b: boolean) => void;
+  passwordsTargetId: string | null;
+  setPasswordsTargetId: (id: string | null) => void;
 };
 
 export const useAegis = create<AegisStore>((set) => ({
   view: "dashboard",
-  setView: (v) => set({ view: v }),
+  setView: (v) => set((state) => ({ view: v, activeVault: v === "files" ? state.activeVault : null, uploadFolderId: v === "files" ? state.uploadFolderId : null })),
+  activeVault: null,
+  setActiveVault: (v) => set({ activeVault: v }),
+  uploadVault: null,
+  setUploadVault: (v) => set({ uploadVault: v }),
+  uploadFolderId: null,
+  setUploadFolderId: (id) => set({ uploadFolderId: id }),
+  fileNavigationTarget: null,
+  navigateToFile: (target) => set((state) => ({ fileNavigationTarget: { ...target, requestId: (state.fileNavigationTarget?.requestId ?? 0) + 1 } })),
+  clearFileNavigationTarget: () => set({ fileNavigationTarget: null }),
   user: null,
-  setUser: (u) => set({ user: u }),
+  setUser: (u) => set((state) => ({ user: typeof u === "function" ? u(state.user) : u })),
   refreshKey: 0,
   bumpRefresh: () => set((s) => ({ refreshKey: s.refreshKey + 1 })),
   searchOpen: false,
@@ -53,4 +78,6 @@ export const useAegis = create<AegisStore>((set) => ({
   setUploadOpen: (b) => set({ uploadOpen: b }),
   locked: false,
   setLocked: (b) => set({ locked: b }),
+  passwordsTargetId: null,
+  setPasswordsTargetId: (id) => set({ passwordsTargetId: id }),
 }));

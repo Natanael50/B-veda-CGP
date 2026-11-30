@@ -7,6 +7,10 @@ export const SESSION_DAYS = 14;
 export const MAX_FAILED_ATTEMPTS = 5;
 export const LOCK_MINUTES = 10;
 
+export function digestSessionToken(token: string): string {
+  return `sha256$${createHash("sha256").update(token).digest("hex")}`;
+}
+
 /* ---------- Password hashing (scrypt) ---------- */
 export function hashPassword(password: string): string {
   const salt = randomBytes(16).toString("hex");
@@ -28,7 +32,26 @@ export function verifyPassword(password: string, stored: string): boolean {
 }
 
 export function hashPin(pin: string): string {
-  return createHash("sha256").update(`aegis-pin:${pin}`).digest("hex");
+  const salt = randomBytes(16).toString("hex");
+  return `scrypt$${salt}$${scryptSync(pin, salt, 32).toString("hex")}`;
+}
+
+export function verifyPin(pin: string, stored: string): boolean {
+  try {
+    if (stored.startsWith("scrypt$")) {
+      const [, salt, hash] = stored.split("$");
+      if (!salt || !hash) return false;
+      const candidate = scryptSync(pin, salt, 32);
+      const expected = Buffer.from(hash, "hex");
+      return candidate.length === expected.length && timingSafeEqual(candidate, expected);
+    }
+    // Compatibilidad con PIN guardados por versiones anteriores (SHA-256 sin sal).
+    const candidate = createHash("sha256").update(`aegis-pin:${pin}`).digest();
+    const expected = Buffer.from(stored, "hex");
+    return candidate.length === expected.length && timingSafeEqual(candidate, expected);
+  } catch {
+    return false;
+  }
 }
 
 /* ---------- Secure tokens / codes ---------- */
@@ -130,18 +153,26 @@ function parseBrowser(ua: string): string {
 
 export async function createSession(userId: string, ua: string, kind = "AUTH", inviteId: string | null = null) {
   const token = randomToken();
+  const now = Date.now();
+  const lifetime = kind === "INVITE" ? 24 * 3600 * 1000 : SESSION_DAYS * 24 * 3600 * 1000;
+  let expiresAt = new Date(now + lifetime);
+  if (kind === "INVITE" && inviteId) {
+    const invite = await db.inviteCode.findUnique({ where: { id: inviteId }, select: { expiresAt: true } });
+    if (invite && invite.expiresAt < expiresAt) expiresAt = invite.expiresAt;
+  }
   const session = await db.session.create({
     data: {
-      token,
+      token: digestSessionToken(token),
       userId,
       kind,
       inviteId,
       userAgent: ua.slice(0, 200),
       device: `${parseBrowser(ua)} en ${parseDevice(ua)}`,
-      expiresAt: new Date(Date.now() + SESSION_DAYS * 24 * 3600 * 1000),
+      expiresAt,
     },
   });
-  return session;
+  // La cookie recibe el token aleatorio original; SQLite guarda solo su digest.
+  return { ...session, token };
 }
 
 export function sessionCookieOptions(maxAgeSeconds: number) {
@@ -191,13 +222,29 @@ export type AuthContext = {
 export async function getAuth(req: NextRequest): Promise<AuthContext | null> {
   const token = req.cookies.get(SESSION_COOKIE)?.value;
   if (!token) return null;
-  const session = await db.session.findUnique({
-    where: { token },
+  const digest = digestSessionToken(token);
+  const session = await db.session.findFirst({
+    where: { OR: [{ token: digest }, { token }] },
     include: { user: true, invite: true },
   });
-  if (!session || session.revoked || session.expiresAt < new Date()) return null;
-  // Refresh lastSeen (best-effort)
-  await db.session.update({ where: { id: session.id }, data: { lastSeen: new Date() } }).catch(() => {});
+  const now = new Date();
+  if (!session || session.revoked || session.expiresAt <= now) return null;
+  if (session.kind !== "AUTH" && session.kind !== "INVITE") return null;
+  if (session.kind === "INVITE") {
+    const invite = session.invite;
+    if (
+      !session.inviteId || !invite || invite.id !== session.inviteId ||
+      invite.userId !== session.userId || invite.revoked || invite.expiresAt <= now
+    ) return null;
+  }
+  // Migra de forma transparente sesiones heredadas que almacenaban el bearer token.
+  if (session.token === token) {
+    await db.session.updateMany({ where: { id: session.id, token }, data: { token: digest } });
+  }
+  // Throttle lastSeen writes; still keeps device/session activity reasonably fresh.
+  if (session.lastSeen.getTime() < now.getTime() - 5 * 60 * 1000) {
+    await db.session.update({ where: { id: session.id }, data: { lastSeen: now } }).catch(() => {});
+  }
   const u = session.user;
   return {
     user: {
@@ -225,7 +272,7 @@ export async function getAuth(req: NextRequest): Promise<AuthContext | null> {
     invite: session.invite
       ? {
           id: session.invite.id,
-          code: session.invite.code,
+          code: "AEGIS-••••-••••",
           permission: session.invite.permission,
           targetType: session.invite.targetType,
           targetId: session.invite.targetId,

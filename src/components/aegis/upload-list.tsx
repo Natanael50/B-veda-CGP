@@ -20,7 +20,7 @@ export function UploadProgressList({ items, onCancel }: { items: UploadItem[]; o
             <p className="text-sm font-medium truncate">{item.name}</p>
             {item.status === "uploading" && (
               <div className="h-1.5 rounded-full bg-muted mt-1 overflow-hidden">
-                <div className="h-full rounded-full transition-all" style={{ width: `${item.pct}%", background: "var(--av-accent)" }} />
+                <div className="h-full rounded-full transition-all" style={{ width: `${item.pct}%`, background: "var(--av-accent)" }} />
               </div>
             )}
             {item.msg ? <p className="text-xs text-muted-foreground mt-0.5 truncate">{item.msg}</p> : null}

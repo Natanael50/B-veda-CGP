@@ -1,12 +1,50 @@
 import { NextRequest, NextResponse } from "next/server";
+import { randomInt } from "node:crypto";
 import { db } from "@/lib/db";
 import {
   SESSION_COOKIE, MAX_FAILED_ATTEMPTS, LOCK_MINUTES,
-  hashPassword, verifyPassword, createSession, sessionCookieOptions,
+  hashPassword, verifyPassword, createSession, sessionCookieOptions, digestSessionToken,
   getAuth, logActivity, notify, generateTotpSecret, verifyTotp, otpauthUri,
 } from "@/lib/auth";
+import { failedAttemptIncrementData, shouldLockAfterAttempts } from "@/lib/auth-security";
+import { consumeMfaRecoveryCode, generateMfaRecoveryCode, MFA_RECOVERY_CODE_COUNT } from "@/lib/mfa-recovery-codes";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+async function recordFailedAttempt(userId: string, method: "password" | "totp"): Promise<boolean> {
+  const now = new Date();
+  const incremented = await db.user.updateMany({
+    where: { id: userId, OR: [{ lockedUntil: null }, { lockedUntil: { lte: now } }] },
+    data: failedAttemptIncrementData(),
+  });
+  if (!incremented.count) return true;
+
+  const current = await db.user.findUnique({ where: { id: userId }, select: { failedAttempts: true, lockedUntil: true } });
+  if (!current) return false;
+  if (current.lockedUntil && current.lockedUntil > now) return true;
+  if (!shouldLockAfterAttempts(current.failedAttempts, MAX_FAILED_ATTEMPTS)) return false;
+
+  const lockedUntil = new Date(Date.now() + LOCK_MINUTES * 60000);
+  const locked = await db.user.updateMany({
+    where: {
+      id: userId,
+      failedAttempts: { gte: MAX_FAILED_ATTEMPTS },
+      OR: [{ lockedUntil: null }, { lockedUntil: { lte: now } }],
+    },
+    data: { failedAttempts: 0, lockedUntil },
+  });
+  if (locked.count) {
+    const description = method === "totp" ? "de verificación" : "de inicio de sesión";
+    await Promise.allSettled([
+      notify(userId, "security", "Cuenta bloqueada temporalmente", `Se detectaron ${MAX_FAILED_ATTEMPTS} intentos fallidos ${description}. La cuenta se bloqueó ${LOCK_MINUTES} minutos.`),
+      logActivity(userId, "security_2fa", `Cuenta bloqueada temporalmente por intentos fallidos ${description}`),
+    ]);
+    return true;
+  }
+
+  const latest = await db.user.findUnique({ where: { id: userId }, select: { lockedUntil: true } });
+  return Boolean(latest?.lockedUntil && latest.lockedUntil > new Date());
+}
 
 export async function GET(req: NextRequest) {
   const auth = await getAuth(req);
@@ -57,24 +95,19 @@ export async function POST(req: NextRequest) {
       return Response.json({ error: `Cuenta bloqueada temporalmente por intentos fallidos. Intenta en ${mins} min.` }, { status: 423 });
     }
     if (!verifyPassword(password, user.passwordHash)) {
-      const failed = user.failedAttempts + 1;
-      const lock = failed >= MAX_FAILED_ATTEMPTS;
-      await db.user.update({
-        where: { id: user.id },
-        data: { failedAttempts: lock ? 0 : failed, lockedUntil: lock ? new Date(Date.now() + LOCK_MINUTES * 60000) : null },
-      });
-      if (lock) {
-        await notify(user.id, "security", "Cuenta bloqueada temporalmente", `Se detectaron ${MAX_FAILED_ATTEMPTS} intentos fallidos de inicio de sesión. La cuenta se bloqueó ${LOCK_MINUTES} minutos.`);
-        await logActivity(user.id, "security_2fa", "Cuenta bloqueada temporalmente por intentos fallidos");
-      }
+      const lock = await recordFailedAttempt(user.id, "password");
       return Response.json({ error: lock ? "Demasiados intentos fallidos. Cuenta bloqueada temporalmente." : "Correo o contraseña incorrectos" }, { status: lock ? 423 : 401 });
     }
     if (user.twoFactorEnabled && user.twoFactorSecret) {
-      const code = String(body.totp ?? "").trim();
-      if (!code) return Response.json({ error: "required_2fa" }, { status: 401 });
-      if (!verifyTotp(user.twoFactorSecret, code)) {
-        await db.user.update({ where: { id: user.id }, data: { failedAttempts: user.failedAttempts + 1 } });
-        return Response.json({ error: "Código de verificación incorrecto" }, { status: 401 });
+      const totp = String(body.totp ?? "").trim();
+      const recoveryCode = String(body.recoveryCode ?? "").trim();
+      if (!totp && !recoveryCode) return Response.json({ error: "required_2fa" }, { status: 401 });
+      const validFactor = Boolean(totp) !== Boolean(recoveryCode)
+        ? (totp ? verifyTotp(user.twoFactorSecret, totp) : await consumeMfaRecoveryCode(user.id, recoveryCode))
+        : false;
+      if (!validFactor) {
+        const lock = await recordFailedAttempt(user.id, "totp");
+        return Response.json({ error: lock ? "Demasiados intentos fallidos. Cuenta bloqueada temporalmente." : "Código de verificación incorrecto o ya utilizado" }, { status: lock ? 423 : 401 });
       }
     }
     await db.user.update({ where: { id: user.id }, data: { failedAttempts: 0, lockedUntil: null } });
@@ -95,9 +128,10 @@ export async function POST(req: NextRequest) {
     if (invite.expiresAt < new Date()) return Response.json({ error: "El código de invitación ha caducado" }, { status: 410 });
     const session = await createSession(invite.userId, ua, "INVITE", invite.id);
     await db.inviteCode.update({ where: { id: invite.id }, data: { uses: { increment: 1 } } });
-    await logActivity(invite.userId, "invite_used", `Alguien accedió con el código ${code} a "${invite.targetName}"`);
+    await logActivity(invite.userId, "invite_used", `Un invitado accedió a "${invite.targetName}"`);
     const res = NextResponse.json({ ok: true });
-    res.cookies.set(SESSION_COOKIE, session.token, sessionCookieOptions(24 * 3600));
+    const cookieAge = Math.max(1, Math.floor((session.expiresAt.getTime() - Date.now()) / 1000));
+    res.cookies.set(SESSION_COOKIE, session.token, sessionCookieOptions(cookieAge));
     return res;
   }
 
@@ -105,9 +139,10 @@ export async function POST(req: NextRequest) {
   if (action === "logout") {
     const token = req.cookies.get(SESSION_COOKIE)?.value;
     if (token) {
-      const s = await db.session.findUnique({ where: { token } });
+      const selector = { OR: [{ token: digestSessionToken(token) }, { token }] };
+      const s = await db.session.findFirst({ where: selector });
       if (s) await logActivity(s.userId, "logout", "Sesión cerrada");
-      await db.session.updateMany({ where: { token }, data: { revoked: true } });
+      await db.session.updateMany({ where: selector, data: { revoked: true } });
     }
     const res = NextResponse.json({ ok: true });
     res.cookies.set(SESSION_COOKIE, "", { ...sessionCookieOptions(0), maxAge: 0 });
@@ -118,6 +153,47 @@ export async function POST(req: NextRequest) {
   const auth = await getAuth(req);
   if (!auth || auth.session.kind !== "AUTH") return Response.json({ error: "No autenticado" }, { status: 401 });
   const userId = auth.user.id;
+
+  /* ---------- GENERAR O REEMPLAZAR CÓDIGOS DE RECUPERACIÓN 2FA ---------- */
+  if (action === "generate-mfa-recovery-codes") {
+    const password = String(body.password ?? "");
+    const totp = String(body.totp ?? "").trim();
+    if (!password || !totp) return Response.json({ error: "Confirma tu contraseña y el código actual de tu app autenticadora" }, { status: 400 });
+
+    const user = await db.user.findUnique({
+      where: { id: userId },
+      select: { passwordHash: true, twoFactorEnabled: true, twoFactorSecret: true, lockedUntil: true },
+    });
+    if (!user || !user.twoFactorEnabled || !user.twoFactorSecret) {
+      return Response.json({ error: "Activa 2FA antes de generar códigos de recuperación" }, { status: 409 });
+    }
+    if (user.lockedUntil && user.lockedUntil > new Date()) {
+      return Response.json({ error: "Cuenta bloqueada temporalmente. Inténtalo más tarde." }, { status: 423 });
+    }
+    if (!verifyPassword(password, user.passwordHash)) {
+      const lock = await recordFailedAttempt(userId, "password");
+      return Response.json({ error: lock ? "Cuenta bloqueada temporalmente. Inténtalo más tarde." : "Reautenticación incorrecta" }, { status: lock ? 423 : 403 });
+    }
+    if (!verifyTotp(user.twoFactorSecret, totp)) {
+      const lock = await recordFailedAttempt(userId, "totp");
+      return Response.json({ error: lock ? "Cuenta bloqueada temporalmente. Inténtalo más tarde." : "Reautenticación incorrecta" }, { status: lock ? 423 : 403 });
+    }
+
+    const generated = Array.from({ length: MFA_RECOVERY_CODE_COUNT }, () => generateMfaRecoveryCode());
+    await db.$transaction(async (tx) => {
+      await tx.mfaRecoveryCode.deleteMany({ where: { userId } });
+      await tx.mfaRecoveryCode.createMany({
+        data: generated.map(({ salt, codeHash }) => ({ userId, salt, codeHash })),
+      });
+      await tx.user.update({ where: { id: userId }, data: { failedAttempts: 0, lockedUntil: null } });
+    });
+    await logActivity(userId, "security_2fa", "Códigos de recuperación de 2FA generados o reemplazados");
+
+    return Response.json(
+      { codes: generated.map(({ code }) => code) },
+      { headers: { "Cache-Control": "private, no-store", Pragma: "no-cache" } },
+    );
+  }
 
   /* ---------- CONFIGURAR 2FA (paso 1: generar secreto) ---------- */
   if (action === "2fa-setup") {
@@ -143,7 +219,10 @@ export async function POST(req: NextRequest) {
     const password = String(body.password ?? "");
     const user = await db.user.findUnique({ where: { id: userId } });
     if (!user || !verifyPassword(password, user.passwordHash)) return Response.json({ error: "Contraseña incorrecta" }, { status: 403 });
-    await db.user.update({ where: { id: userId }, data: { twoFactorEnabled: false, twoFactorSecret: "" } });
+    await db.$transaction(async (tx) => {
+      await tx.user.update({ where: { id: userId }, data: { twoFactorEnabled: false, twoFactorSecret: "" } });
+      await tx.mfaRecoveryCode.deleteMany({ where: { userId } });
+    });
     await logActivity(userId, "security_2fa", "Autenticación de dos factores desactivada");
     return Response.json({ ok: true });
   }
@@ -155,7 +234,12 @@ export async function POST(req: NextRequest) {
     if (next.length < 8) return Response.json({ error: "La nueva contraseña debe tener al menos 8 caracteres" }, { status: 400 });
     const user = await db.user.findUnique({ where: { id: userId } });
     if (!user || !verifyPassword(current, user.passwordHash)) return Response.json({ error: "La contraseña actual no es correcta" }, { status: 403 });
+    const encryptedCredentials = await db.credential.count({ where: { userId, deletedAt: null } });
+    if (encryptedCredentials > 0) {
+      return Response.json({ error: "No se puede cambiar la contraseña mientras existan credenciales cifradas: primero se necesita migrar su clave de cifrado para evitar perder acceso a ellas.", code: "CREDENTIAL_REKEY_REQUIRED" }, { status: 409 });
+    }
     await db.user.update({ where: { id: userId }, data: { passwordHash: hashPassword(next) } });
+    await db.session.updateMany({ where: { userId, revoked: false, id: { not: auth.session.id } }, data: { revoked: true } });
     await logActivity(userId, "password_change", "Contraseña de la cuenta actualizada");
     await notify(userId, "security", "Contraseña actualizada", "La contraseña de tu cuenta cambió correctamente.");
     return Response.json({ ok: true });
@@ -165,11 +249,7 @@ export async function POST(req: NextRequest) {
   if (action === "generate-recovery") {
     const words = ["acero", "bahia", "cobre", "delta", "eco", "faro", "gema", "hilo", "isla", "jade", "kilo", "luna", "mar", "nido", "oso", "pino", "queso", "rana", "sal", "tango", "uva", "vela", "yema", "zorro"];
     const phrase: string[] = [];
-    const seen = new Set<number>();
-    while (seen.size < 12) {
-      const i = Math.floor(Math.random() * words.length);
-      if (!seen.has(i)) { seen.add(i); phrase.push(words[i]); }
-    }
+    for (let i = 0; i < 12; i++) phrase.push(words[randomInt(words.length)]);
     await db.user.update({ where: { id: userId }, data: { recoveryPhrase: phrase.join(" ") } });
     return Response.json({ phrase: phrase.join(" ") });
   }

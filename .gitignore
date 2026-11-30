@@ -41,7 +41,7 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
-local-*
+/local-*
 .claude
 .z-ai-config
 *.log
@@ -73,3 +73,28 @@ Caddyfile
 # design references & screenshots
 /upload/
 /shots/
+
+# Secretos y configuración de entorno local
+.env.*
+!.env.example
+
+# Bases de datos locales y archivos SQLite auxiliares
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Cargas y directorios de ejecución locales
+/uploads/
+/runtime/
+/tmp/
+
+# Temporales y copias de editor
+*.tmp
+*.temp
+*.swp
+*~
