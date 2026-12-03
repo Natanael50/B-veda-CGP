@@ -9,6 +9,8 @@ import { createSession, digestSessionToken, generateTotpSecret, hashPassword, ha
 import { consumeMfaRecoveryCode, MFA_RECOVERY_CODE_COUNT } from "@/lib/mfa-recovery-codes";
 import { GET as authGet, POST as authPost } from "@/app/api/auth/route";
 import { GET as notesGet, POST as notesPost, PATCH as notesPatch, DELETE as notesDelete } from "@/app/api/notes/route";
+import { GET as noteVersionsGet } from "@/app/api/notes/[id]/versions/route";
+import { POST as noteVersionRestore } from "@/app/api/notes/[id]/versions/[versionId]/restore/route";
 import { GET as credentialsGet, POST as credentialsPost } from "@/app/api/credentials/route";
 import { POST as noteUnlock } from "@/app/api/notes/[id]/unlock/route";
 import { GET as filesGet, POST as filesPost, DELETE as filesDelete } from "@/app/api/files/route";
@@ -42,10 +44,11 @@ import { POST as ownerRequestItemPost } from "@/app/api/upload-requests/items/[i
 import { GET as ownerRequestItemContentGet } from "@/app/api/upload-requests/items/[id]/content/route";
 import { cleanupIncompleteUploadRequests, hashUploadRequestToken } from "@/lib/upload-requests";
 
-function request(path: string, method = "GET", token?: string, body?: unknown) {
+function request(path: string, method = "GET", token?: string, body?: unknown, extraHeaders: Record<string, string> = {}) {
   const headers = new Headers({ origin: "http://localhost", host: "localhost" });
   if (token) headers.set("cookie", `aegis_session=${token}`);
   if (body !== undefined) headers.set("content-type", "application/json");
+  for (const [name, value] of Object.entries(extraHeaders)) headers.set(name, value);
   return new NextRequest(`http://localhost${path}`, {
     method,
     headers,
@@ -873,12 +876,142 @@ describe("API real de seguridad (SQLite temporal)", () => {
     const edited = await notesPatch(request("/api/notes", "PATCH", token, { id, unlockPin: "4826", title: "Updated" }));
     expect(edited.status).toBe(200);
     expect((await edited.json()).note.content).toBe("");
+    expect(await db.noteVersion.count({ where: { noteId: id } })).toBe(1);
     const trashed = await notesDelete(request("/api/notes", "DELETE", token, { id, pin: "4826" }));
     expect(trashed.status).toBe(200);
     expect((await db.note.findUnique({ where: { id } }))?.deletedAt).not.toBeNull();
     expect((await notesDelete(request("/api/notes", "DELETE", token, { id, pin: "4826", permanent: true }))).status).toBe(200);
     expect(await db.note.findUnique({ where: { id } })).toBeNull();
+    expect(await db.noteVersion.count({ where: { noteId: id } })).toBe(0);
     expect(user.id).toBeTruthy();
+  });
+
+  test("el historial conserva snapshots privados y restaura solo versiones de la nota del propietario", async () => {
+    const { user, token } = await freshOwner();
+    const created = await notesPost(request("/api/notes", "POST", token, { title: "Plan inicial", content: "Primera idea", tags: ["proyecto"] }));
+    expect(created.status).toBe(200);
+    const id = (await created.json()).note.id as string;
+
+    expect((await notesPatch(request("/api/notes", "PATCH", token, { id, isFavorite: true }))).status).toBe(200);
+    expect(await db.noteVersion.count({ where: { noteId: id, userId: user.id } })).toBe(0);
+
+    const changed = await notesPatch(request("/api/notes", "PATCH", token, { id, title: "Plan actualizado", content: "Idea revisada", tags: ["nuevo"] }));
+    expect(changed.status).toBe(200);
+    const unauthenticated = await noteVersionsGet(request(`/api/notes/${id}/versions`), { params: Promise.resolve({ id }) });
+    expect(unauthenticated.status).toBe(401);
+    const list = await noteVersionsGet(request(`/api/notes/${id}/versions`, "GET", token), { params: Promise.resolve({ id }) });
+    expect(list.status).toBe(200);
+    const versions = (await list.json()).versions as Array<{ id: string; title: string; createdAt: string }>;
+    expect(versions).toHaveLength(1);
+    expect(versions[0].title).toBe("Plan inicial");
+    expect("content" in versions[0]).toBe(false);
+
+    const preview = await noteVersionsGet(
+      request(`/api/notes/${id}/versions?versionId=${versions[0].id}`, "GET", token),
+      { params: Promise.resolve({ id }) },
+    );
+    expect(preview.status).toBe(200);
+    const previewBody = await preview.json();
+    expect(previewBody.version.content).toBe("Primera idea");
+    expect(previewBody.version.tags).toBe(JSON.stringify(["proyecto"]));
+    expect(preview.headers.get("cache-control")).toBe("private, no-store");
+
+    const otherUser = await db.user.create({ data: { email: "other-note-owner@test.local", name: "Other", passwordHash: "unused" } });
+    const otherSession = await createSession(otherUser.id, "other-owner-test");
+    const foreignPreview = await noteVersionsGet(
+      request(`/api/notes/${id}/versions?versionId=${versions[0].id}`, "GET", otherSession.token),
+      { params: Promise.resolve({ id }) },
+    );
+    expect(foreignPreview.status).toBe(404);
+
+    const restored = await noteVersionRestore(
+      request(`/api/notes/${id}/versions/${versions[0].id}/restore`, "POST", token, {}),
+      { params: Promise.resolve({ id, versionId: versions[0].id }) },
+    );
+    expect(restored.status).toBe(200);
+    const restoredBody = await restored.json();
+    expect(restoredBody.restored).toBe(true);
+    expect(restoredBody.note.title).toBe("Plan inicial");
+    expect(restoredBody.note.content).toBe("Primera idea");
+    expect(JSON.parse(restoredBody.note.tags)).toEqual(["proyecto"]);
+    expect(await db.noteVersion.count({ where: { noteId: id, userId: user.id } })).toBe(2);
+
+    const repeatedRestore = await noteVersionRestore(
+      request(`/api/notes/${id}/versions/${versions[0].id}/restore`, "POST", token, {}),
+      { params: Promise.resolve({ id, versionId: versions[0].id }) },
+    );
+    expect((await repeatedRestore.json()).restored).toBe(false);
+    expect(await db.noteVersion.count({ where: { noteId: id, userId: user.id } })).toBe(2);
+  });
+
+  test("limita la respuesta y la retención efectiva a las 50 versiones más recientes", async () => {
+    const { user, token } = await freshOwner();
+    const created = await notesPost(request("/api/notes", "POST", token, { title: "Límite", content: "Actual" }));
+    const id = (await created.json()).note.id as string;
+    const firstTimestamp = Date.now() - 100_000;
+    for (let index = 0; index < 52; index++) {
+      await db.noteVersion.create({
+        data: { noteId: id, userId: user.id, versionNumber: index + 1, title: `Anterior ${index}`, content: `Contenido ${index}`, tags: "[]", createdAt: new Date(firstTimestamp + index * 1_000) },
+      });
+    }
+    const oldest = await db.noteVersion.findFirst({ where: { noteId: id, userId: user.id }, orderBy: { versionNumber: "asc" }, select: { id: true } });
+    const list = await noteVersionsGet(request(`/api/notes/${id}/versions`, "GET", token), { params: Promise.resolve({ id }) });
+    expect((await list.json()).versions).toHaveLength(50);
+
+    const changed = await notesPatch(request("/api/notes", "PATCH", token, { id, content: "Actualizada" }));
+    expect(changed.status).toBe(200);
+    expect(await db.noteVersion.count({ where: { noteId: id, userId: user.id } })).toBe(50);
+    expect(oldest && await db.noteVersion.findUnique({ where: { id: oldest.id } })).toBeNull();
+  });
+
+  test("historial exige el PIN actual y respeta el bloqueo de bóvedas", async () => {
+    const { user, token } = await freshOwner();
+    const protectedCreate = await notesPost(request("/api/notes", "POST", token, { title: "Protegida", content: "Secreto v1", pin: "4826" }));
+    const protectedId = (await protectedCreate.json()).note.id as string;
+    expect((await notesPatch(request("/api/notes", "PATCH", token, { id: protectedId, unlockPin: "4826", content: "Secreto v2" }))).status).toBe(200);
+
+    const missingPin = await noteVersionsGet(request(`/api/notes/${protectedId}/versions`, "GET", token), { params: Promise.resolve({ id: protectedId }) });
+    expect(missingPin.status).toBe(400);
+    const wrongPin = await noteVersionsGet(
+      request(`/api/notes/${protectedId}/versions`, "GET", token, undefined, { "x-note-pin": "0000" }),
+      { params: Promise.resolve({ id: protectedId }) },
+    );
+    expect(wrongPin.status).toBe(423);
+    const correctPin = await noteVersionsGet(
+      request(`/api/notes/${protectedId}/versions`, "GET", token, undefined, { "x-note-pin": "4826" }),
+      { params: Promise.resolve({ id: protectedId }) },
+    );
+    expect(correctPin.status).toBe(200);
+    const protectedVersions = (await correctPin.json()).versions as Array<{ id: string }>;
+    const protectedPreview = await noteVersionsGet(
+      request(`/api/notes/${protectedId}/versions?versionId=${protectedVersions[0].id}`, "GET", token, undefined, { "x-note-pin": "4826" }),
+      { params: Promise.resolve({ id: protectedId }) },
+    );
+    expect((await protectedPreview.json()).version.content).toBe("Secreto v1");
+
+    const protectedRestoreMissingPin = await noteVersionRestore(
+      request(`/api/notes/${protectedId}/versions/${protectedVersions[0].id}/restore`, "POST", token, {}),
+      { params: Promise.resolve({ id: protectedId, versionId: protectedVersions[0].id }) },
+    );
+    expect(protectedRestoreMissingPin.status).toBe(400);
+    const protectedRestore = await noteVersionRestore(
+      request(`/api/notes/${protectedId}/versions/${protectedVersions[0].id}/restore`, "POST", token, { unlockPin: "4826" }),
+      { params: Promise.resolve({ id: protectedId, versionId: protectedVersions[0].id }) },
+    );
+    expect(protectedRestore.status).toBe(200);
+    expect((await protectedRestore.json()).note.content).toBe("");
+    expect((await db.note.findUnique({ where: { id: protectedId } }))?.content).toBe("Secreto v1");
+
+    const vault = await db.vault.create({ data: { userId: user.id, name: "Historial privado", pinHash: hashPin("1357") } });
+    const vaultNote = await db.note.create({ data: { userId: user.id, vaultId: vault.id, title: "Bóveda", content: "Ahora", tags: "[]" } });
+    await db.noteVersion.create({ data: { noteId: vaultNote.id, userId: user.id, versionNumber: 1, title: "Bóveda antes", content: "Antes", tags: "[]" } });
+    const lockedHistory = await noteVersionsGet(request(`/api/notes/${vaultNote.id}/versions`, "GET", token), { params: Promise.resolve({ id: vaultNote.id }) });
+    expect(lockedHistory.status).toBe(423);
+
+    const vaultUnlock = await vaultsPatch(request("/api/vaults", "PATCH", token, { id: vault.id, action: "unlock", pin: "1357" }));
+    expect(vaultUnlock.status).toBe(200);
+    const accessibleHistory = await noteVersionsGet(request(`/api/notes/${vaultNote.id}/versions`, "GET", token), { params: Promise.resolve({ id: vaultNote.id }) });
+    expect(accessibleHistory.status).toBe(200);
   });
 
   test("PIN de bóveda concede acceso real por sesión, con lockout y expiración", async () => {

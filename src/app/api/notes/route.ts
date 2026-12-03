@@ -2,6 +2,7 @@ import { NextRequest } from "next/server";
 import { db } from "@/lib/db";
 import { getAuth, unauthorized, forbidden, logActivity, hashPin } from "@/lib/auth";
 import { toNoteListDto } from "@/lib/note-security";
+import { createNoteVersion, hasVersionableNoteChange, pruneNoteVersions } from "@/lib/note-versions";
 import { isValidPinFormat, verifyPinWithLockout } from "@/lib/pin-attempts";
 import { getVaultScope, hasVaultAccess, lockedVaultResponse, vaultScopeWhere } from "@/lib/vault-access";
 
@@ -74,7 +75,7 @@ export async function PATCH(req: NextRequest) {
   const userId = auth.user.id;
   const body = await req.json().catch(() => ({}));
   const id = String(body.id ?? "");
-  const note = await db.note.findFirst({ where: { id, userId, deletedAt: null } });
+  let note = await db.note.findFirst({ where: { id, userId, deletedAt: null } });
   if (!note) return Response.json({ error: "Nota no encontrada" }, { status: 404 });
   if (!await canAccessNoteVault(auth, note.vaultId)) return lockedVaultResponse();
 
@@ -84,6 +85,12 @@ export async function PATCH(req: NextRequest) {
     const checked = await verifyPinWithLockout("note", id, userId, suppliedPin);
     if (checked.status !== "ok") return pinFailure(checked);
   }
+
+  const refreshed = await db.note.findFirst({ where: { id, userId, deletedAt: null } });
+  if (!refreshed) return Response.json({ error: "Nota no encontrada" }, { status: 404 });
+  if (refreshed.pinHash !== note.pinHash) return Response.json({ error: "La nota cambió; vuelve a verificar el PIN." }, { status: 409, headers: { "Cache-Control": "private, no-store" } });
+  note = refreshed;
+  if (!await canAccessNoteVault(auth, note.vaultId)) return lockedVaultResponse();
 
   if (body.pin !== undefined && body.pin !== null && body.pin !== "" && !isValidPinFormat(body.pin)) {
     return Response.json({ error: "El PIN debe tener entre 4 y 12 dígitos" }, { status: 400 });
@@ -111,7 +118,30 @@ export async function PATCH(req: NextRequest) {
     data.pinLockedUntil = null;
   }
 
-  const updated = await db.note.update({ where: { id }, data });
+  let updated: typeof note | null;
+  if (hasVersionableNoteChange(note, data)) {
+    try {
+      updated = await db.$transaction(async (tx) => {
+        await createNoteVersion(tx, note);
+        const changed = await tx.note.updateMany({
+          where: { id, userId, deletedAt: null, updatedAt: note.updatedAt, pinHash: note.pinHash, vaultId: note.vaultId },
+          data,
+        });
+        if (changed.count !== 1) throw new Error("note_changed_during_versioned_update");
+
+        await pruneNoteVersions(tx, id, userId);
+        return tx.note.findFirst({ where: { id, userId, deletedAt: null } });
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message === "note_changed_during_versioned_update") {
+        return Response.json({ error: "La nota cambió; vuelve a cargarla antes de guardar." }, { status: 409, headers: { "Cache-Control": "private, no-store" } });
+      }
+      throw error;
+    }
+  } else {
+    updated = await db.note.update({ where: { id }, data });
+  }
+  if (!updated) return Response.json({ error: "Nota no encontrada" }, { status: 404 });
   await logActivity(userId, "note_update", `Modificaste la nota "${updated.title}"`);
   return Response.json({ note: toNoteListDto(updated) }, { headers: { "Cache-Control": "private, no-store" } });
 }

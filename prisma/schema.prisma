@@ -37,6 +37,7 @@ model User {
   folders       Folder[]
   files         FileItem[]
   notes         Note[]
+  noteVersions  NoteVersion[]
   credentials   Credential[]
   activities    Activity[]
   invites       InviteCode[]
@@ -198,6 +199,24 @@ model Note {
 
   user  User    @relation(fields: [userId], references: [id], onDelete: Cascade)
   vault Vault?  @relation(fields: [vaultId], references: [id], onDelete: SetNull)
+  versions NoteVersion[]
+}
+
+model NoteVersion {
+  id        String   @id @default(cuid())
+  noteId    String
+  userId    String
+  versionNumber Int
+  title     String
+  content   String
+  tags      String   @default("[]")
+  createdAt DateTime @default(now())
+
+  note Note @relation(fields: [noteId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([noteId, userId, versionNumber])
+  @@index([noteId, userId, createdAt])
 }
 
 model Credential {

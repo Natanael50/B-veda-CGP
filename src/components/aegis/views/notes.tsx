@@ -15,7 +15,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import {
-  Plus, Search, Star, MoreVertical, Pencil, Trash2, Lock, Unlock, KeyRound, CheckCircle2, Tag, Save,
+  Plus, Search, Star, MoreVertical, Pencil, Trash2, Lock, Unlock, KeyRound, CheckCircle2, Tag, Save, History, RotateCcw,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -23,6 +23,18 @@ type Note = {
   id: string; title: string; content: string; tags: string; isFavorite: boolean;
   hasPin: boolean; vaultId: string | null; updatedAt: string; createdAt: string;
 };
+
+type NoteVersionListItem = { id: string; title: string; createdAt: string };
+type NoteVersionPreview = NoteVersionListItem & { content: string; tags: string };
+
+function parseNoteTags(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw || "[]");
+    return Array.isArray(parsed) ? parsed.filter((tag): tag is string => typeof tag === "string").slice(0, 50) : [];
+  } catch {
+    return [];
+  }
+}
 
 export default function NotesView() {
   const { refreshKey, bumpRefresh } = useAegis();
@@ -52,6 +64,12 @@ export default function NotesView() {
   const [newPin, setNewPin] = useState("");
   const [unlocked, setUnlocked] = useState<{ id: string; content: string; pin: string } | null>(null);
   const [pinBusy, setPinBusy] = useState(false);
+  const [versionHistoryOpen, setVersionHistoryOpen] = useState(false);
+  const [versionHistory, setVersionHistory] = useState<NoteVersionListItem[]>([]);
+  const [selectedVersion, setSelectedVersion] = useState<NoteVersionPreview | null>(null);
+  const [versionHistoryLoading, setVersionHistoryLoading] = useState(false);
+  const [versionPreviewLoading, setVersionPreviewLoading] = useState(false);
+  const [versionRestoreBusy, setVersionRestoreBusy] = useState(false);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const load = useCallback(async () => {
@@ -116,13 +134,13 @@ export default function NotesView() {
   }, [notes, showFavorites, tagFilter, search]);
 
   /* Autoguardado con debounce */
-  const save = useCallback(async (silent = false) => {
-    if (!activeId || editorNoteId !== activeId) return;
+  const save = useCallback(async (silent = false): Promise<boolean> => {
+    if (!activeId || editorNoteId !== activeId) return false;
     const savingId = activeId;
     const savingVersion = draftVersion.current;
     const protectedNote = notes.find((n) => n.id === activeId)?.hasPin;
     const currentPin = protectedNote && unlocked?.id === activeId ? unlocked.pin : "";
-    if (protectedNote && !currentPin) return;
+    if (protectedNote && !currentPin) return false;
     setSaving("saving");
     try {
       const res = await api<{ note: Note }>("/api/notes", {
@@ -130,19 +148,23 @@ export default function NotesView() {
         body: JSON.stringify({ id: activeId, title: title || "Nota sin título", content, tags, ...(protectedNote ? { unlockPin: currentPin } : {}) }),
       });
       setNotes((prev) => prev.map((n) => (n.id === res.note.id ? res.note : n)));
+      let savedCurrentDraft = false;
       if (activeIdRef.current === savingId) {
         if (draftVersion.current === savingVersion) {
           setDirty(false);
           if (protectedNote) setUnlocked((current) => current?.id === savingId ? { ...current, content } : current);
           setSaving("saved");
+          savedCurrentDraft = true;
           setTimeout(() => { if (activeIdRef.current === savingId) setSaving("idle"); }, 1600);
         } else setSaving("idle");
       }
-      if (!silent) toast.success("Nota guardada");
+      if (!silent && savedCurrentDraft) toast.success("Nota guardada");
       bumpRefresh();
+      return savedCurrentDraft;
     } catch (err) {
       if (activeIdRef.current === savingId) setSaving("idle");
       showErrorToast(err);
+      return false;
     }
   }, [activeId, editorNoteId, title, content, tags, bumpRefresh, notes, unlocked]);
 
@@ -152,6 +174,90 @@ export default function NotesView() {
     saveTimer.current = setTimeout(() => save(true), 1200);
     return () => { if (saveTimer.current) clearTimeout(saveTimer.current); };
   }, [title, content, tags, dirty, activeId, editorNoteId, save]);
+
+  async function loadVersionPreview(noteId: string, versionId: string, unlockPin: string) {
+    setVersionPreviewLoading(true);
+    try {
+      const headers: Record<string, string> = unlockPin ? { "x-note-pin": unlockPin } : {};
+      const data = await api<{ version: NoteVersionPreview }>(
+        `/api/notes/${encodeURIComponent(noteId)}/versions?versionId=${encodeURIComponent(versionId)}`,
+        { headers },
+      );
+      setSelectedVersion(data.version);
+    } catch (err) {
+      showErrorToast(err);
+    } finally {
+      setVersionPreviewLoading(false);
+    }
+  }
+
+  async function openVersionHistory() {
+    if (!activeNote || !editorReady) return;
+    const note = activeNote;
+    const unlockPin = note.hasPin && unlocked?.id === note.id ? unlocked.pin : "";
+    if (note.hasPin && !unlockPin) {
+      setPin("");
+      setPinDialog({ note, mode: "open" });
+      return;
+    }
+    if (dirty && !await save(true)) return;
+    setVersionHistoryOpen(true);
+    setVersionHistoryLoading(true);
+    setVersionHistory([]);
+    setSelectedVersion(null);
+    try {
+      const headers: Record<string, string> = unlockPin ? { "x-note-pin": unlockPin } : {};
+      const data = await api<{ versions: NoteVersionListItem[] }>(
+        `/api/notes/${encodeURIComponent(note.id)}/versions`,
+        { headers },
+      );
+      setVersionHistory(data.versions);
+      if (data.versions.length) await loadVersionPreview(note.id, data.versions[0].id, unlockPin);
+    } catch (err) {
+      showErrorToast(err);
+    } finally {
+      setVersionHistoryLoading(false);
+    }
+  }
+
+  async function restoreSelectedVersion() {
+    if (!activeNote || !selectedVersion || versionRestoreBusy) return;
+    const note = activeNote;
+    const unlockPin = note.hasPin && unlocked?.id === note.id ? unlocked.pin : "";
+    if (note.hasPin && !unlockPin) {
+      setPin("");
+      setPinDialog({ note, mode: "open" });
+      return;
+    }
+    if (!confirm(`¿Restaurar la versión "${selectedVersion.title}"? El estado actual se guardará primero como otra versión.`)) return;
+
+    setVersionRestoreBusy(true);
+    try {
+      const res = await api<{ note: Note; restored: boolean }>(
+        `/api/notes/${encodeURIComponent(note.id)}/versions/${encodeURIComponent(selectedVersion.id)}/restore`,
+        { method: "POST", body: JSON.stringify(note.hasPin ? { unlockPin } : {}) },
+      );
+      setNotes((prev) => prev.map((item) => item.id === res.note.id ? res.note : item));
+      if (activeIdRef.current === note.id) {
+        setTitle(res.note.title);
+        setContent(selectedVersion.content);
+        setTags(parseNoteTags(res.note.tags));
+        setDirty(false);
+        setSaving("saved");
+        if (note.hasPin && unlocked?.id === note.id) {
+          setUnlocked({ id: note.id, content: selectedVersion.content, pin: unlocked.pin });
+        }
+      }
+      setVersionHistoryOpen(false);
+      setSelectedVersion(null);
+      toast.success(res.restored ? "Versión restaurada; el estado anterior quedó en el historial." : "Esa versión ya estaba aplicada.");
+      bumpRefresh();
+    } catch (err) {
+      showErrorToast(err);
+    } finally {
+      setVersionRestoreBusy(false);
+    }
+  }
 
   function openNewNote() {
     setNewDraft(createNoteDraft());
@@ -360,6 +466,7 @@ export default function NotesView() {
                     if (activeId !== n.id) {
                       if (dirty) void save(true);
                       setContent(""); setEditorNoteId(null); setUnlocked(null); setPin(""); setNewPin("");
+                      setVersionHistoryOpen(false); setSelectedVersion(null);
                     }
                     setActiveId(n.id);
                   }}
@@ -409,6 +516,8 @@ export default function NotesView() {
                     ) : (
                       <DropdownMenuItem onClick={() => { setPin(""); setNewPin(""); setPinDialog({ note: activeNote, mode: "lock" }); }}><Lock className="w-4 h-4 mr-2" /> Bloquear con PIN</DropdownMenuItem>
                     )}
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem onClick={() => void openVersionHistory()}><History className="w-4 h-4 mr-2" /> Historial de versiones</DropdownMenuItem>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem className="text-red-600" onClick={() => deleteNote(activeNote)}><Trash2 className="w-4 h-4 mr-2" /> Eliminar</DropdownMenuItem>
                   </DropdownMenuContent>
@@ -526,6 +635,61 @@ export default function NotesView() {
             <Button type="button" variant="outline" onClick={() => handleNewNoteOpenChange(false)} disabled={creatingNote}>Cancelar</Button>
             <Button type="button" onClick={createNote} disabled={!newDraft.title.trim() || creatingNote} style={{ background: "var(--av-accent)" }}>
               {creatingNote ? "Creando..." : "Crear nota"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Historial de versiones */}
+      <Dialog open={versionHistoryOpen} onOpenChange={(open) => { setVersionHistoryOpen(open); if (!open) setSelectedVersion(null); }}>
+        <DialogContent className="sm:max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2"><History className="w-4 h-4" /> Historial de versiones</DialogTitle>
+            <p className="text-sm text-muted-foreground">Vista previa de versiones anteriores. Al restaurar, el estado actual se conserva en el historial.</p>
+          </DialogHeader>
+          <div className="grid grid-cols-1 md:grid-cols-[250px_minmax(0,1fr)] gap-3 min-h-0 flex-1 overflow-hidden">
+            <div className="max-h-[28vh] md:max-h-none overflow-y-auto av-scroll space-y-1 pr-1">
+              {versionHistoryLoading && <p className="text-sm text-muted-foreground py-4 text-center">Cargando versiones…</p>}
+              {!versionHistoryLoading && versionHistory.length === 0 && <p className="text-sm text-muted-foreground py-4 text-center">Aún no hay versiones guardadas.</p>}
+              {versionHistory.map((version) => (
+                <button
+                  key={version.id}
+                  type="button"
+                  onClick={() => {
+                    if (!activeNote) return;
+                    const unlockPin = activeNote.hasPin && unlocked?.id === activeNote.id ? unlocked.pin : "";
+                    void loadVersionPreview(activeNote.id, version.id, unlockPin);
+                  }}
+                  className={`w-full rounded-lg border px-3 py-2 text-left transition-colors hover:bg-accent ${selectedVersion?.id === version.id ? "border-[var(--av-accent)] bg-accent/50" : "border-transparent"}`}
+                >
+                  <span className="block truncate text-sm font-medium">{version.title || "Nota sin título"}</span>
+                  <span className="mt-1 block text-xs text-muted-foreground">{new Date(version.createdAt).toLocaleString()}</span>
+                </button>
+              ))}
+            </div>
+            <div className="min-h-[240px] md:min-h-0 overflow-y-auto av-scroll rounded-xl border p-4">
+              {versionPreviewLoading && <p className="text-sm text-muted-foreground">Cargando vista previa…</p>}
+              {!versionPreviewLoading && selectedVersion && (
+                <div className="space-y-3">
+                  <div>
+                    <h3 className="text-base font-semibold break-words">{selectedVersion.title || "Nota sin título"}</h3>
+                    <p className="mt-1 text-xs text-muted-foreground">{new Date(selectedVersion.createdAt).toLocaleString()}</p>
+                  </div>
+                  {parseNoteTags(selectedVersion.tags).length > 0 && (
+                    <div className="flex flex-wrap gap-1.5" aria-label="Etiquetas de la versión">
+                      {parseNoteTags(selectedVersion.tags).map((tag) => <Badge key={tag} variant="secondary">{tag}</Badge>)}
+                    </div>
+                  )}
+                  <Textarea value={selectedVersion.content} readOnly aria-label="Vista previa de la versión" className="min-h-[220px] resize-y leading-relaxed" />
+                </div>
+              )}
+              {!versionPreviewLoading && !selectedVersion && !versionHistoryLoading && <p className="text-sm text-muted-foreground">Selecciona una versión para previsualizarla.</p>}
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 border-t pt-3">
+            <Button variant="outline" onClick={() => setVersionHistoryOpen(false)}>Cerrar</Button>
+            <Button onClick={() => void restoreSelectedVersion()} disabled={!selectedVersion || versionRestoreBusy || versionPreviewLoading} style={{ background: "var(--av-accent)" }}>
+              <RotateCcw className="w-4 h-4 mr-1" /> {versionRestoreBusy ? "Restaurando…" : "Restaurar esta versión"}
             </Button>
           </div>
         </DialogContent>
